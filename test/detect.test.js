@@ -2576,6 +2576,9 @@ test("detect -v prints the version like --version, the usage lists it, and an un
   const unknown = run("-x");
   assert.strictEqual(unknown.status, 1);
   assert.match(unknown.stderr, /^Unknown option -x\n/);
+  const value = run("--fail-on", "-v", __dirname);
+  assert.strictEqual(value.status, 1);
+  assert.match(value.stderr, /Unknown severity: -v\./);
 });
 
 test("the installer rejects an unknown agent before it copies anything", () => {

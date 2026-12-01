@@ -3754,8 +3754,8 @@ function main(argv) {
     console.log(USAGE);
     return 0;
   }
-  // -v is the short form of --version, as in the installer (issue #478).
-  if (args.includes("--version") || args.includes("-v")) {
+  // -v is the short form of --version, as in the installer (issue #478), unless it is the value of an option.
+  if (args.some((arg, i) => (arg === "--version" || arg === "-v") && !["--platform", "--fail-on", "--ignore"].includes(args[i - 1]))) {
     console.log(PACKAGE_VERSION);
     return 0;
   }
