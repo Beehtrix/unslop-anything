@@ -2462,6 +2462,24 @@ test("--version prints the package version from the installer and from the detec
   }
 });
 
+test("detect -v prints the version like --version, the usage lists it, and an unknown short option still fails (issue #478)", () => {
+  const { spawnSync } = require("child_process");
+  const version = require("../package.json").version;
+  const detect = path.join(__dirname, "..", "skills", "unslop-anything", "scripts", "detect.js");
+  const run = (...argv) => spawnSync(process.execPath, [detect, ...argv], { encoding: "utf8" });
+  for (const flag of ["-v", "--version"]) {
+    const result = run(flag);
+    assert.strictEqual(result.status, 0, flag);
+    assert.strictEqual(result.stdout, version + "\n", flag);
+    assert.strictEqual(result.stderr, "", flag);
+  }
+  assert.match(run("--help").stdout, /\[-v \| --version\]/);
+  // Quiet case: an unknown short option is still rejected.
+  const unknown = run("-x");
+  assert.strictEqual(unknown.status, 1);
+  assert.match(unknown.stderr, /^Unknown option -x\n/);
+});
+
 test("the installer rejects an unknown agent before it copies anything", () => {
   const fs = require("fs");
   const os = require("os");
