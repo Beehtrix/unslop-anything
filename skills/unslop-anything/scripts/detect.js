@@ -292,15 +292,7 @@ function blankComments(text, stack) {
   const blank = (from, to) => {
     for (let i = from; i < to; i++) if (out[i] !== "\n") out[i] = " ";
   };
-  if (stack === "xml") {
-    for (let i = text.indexOf("<!--"); i !== -1; ) {
-      const close = text.indexOf("-->", i + 4);
-      if (close === -1) break;
-      blank(i, close + 3);
-      i = text.indexOf("<!--", close + 3);
-    }
-    return out.join("");
-  }
+  if (stack === "xml") return blankPairs(text, "<!--", "-->");
   let htmlCommentOpen = stack === "web";
   const web = htmlCommentOpen;
   const frontmatter = web ? /^---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/.exec(text) : null;
@@ -400,6 +392,36 @@ function blankComments(text, stack) {
       quote = c;
     }
     i++;
+  }
+  return out.join("");
+}
+
+// Issue #472: each template language's own comment syntax, picked by file name.
+const TEMPLATE_COMMENTS = [
+  [[".blade.php"], [["{{--", "--}}"]]],
+  [[".twig", ".njk"], [["{#", "#}"]]],
+  [[".hbs", ".handlebars"], [["{{!--", "--}}"], ["{{!", "}}"]]],
+  [[".ejs", ".html.erb"], [["<%#", "%>"]]],
+];
+
+function blankTemplateComments(text, file) {
+  const name = path.basename(file).toLowerCase();
+  const entry = TEMPLATE_COMMENTS.find(([suffixes]) => suffixes.some((suffix) => name.endsWith(suffix)));
+  if (!entry) return text;
+  let out = text;
+  for (const [open, close] of entry[1]) out = blankPairs(out, open, close);
+  return out;
+}
+
+// Blanks every open...close pair, keeping offsets and newlines.
+function blankPairs(text, open, close) {
+  const out = text.split("");
+  for (let i = text.indexOf(open); i !== -1; ) {
+    const end = text.indexOf(close, i + open.length);
+    if (end === -1) break;
+    const stop = end + close.length;
+    for (let j = i; j < stop; j++) if (out[j] !== "\n") out[j] = " ";
+    i = text.indexOf(open, stop);
   }
   return out.join("");
 }
@@ -1127,32 +1149,15 @@ function isTextBrush(code, index) {
   return false;
 }
 
-// True when the match at `index` sits inside a log call (console.*,
-// logger.*, Log.*, print, debugPrint, NSLog) or a `throw new ...(...)`
-// that is still open there: on the same line, or opened on a line above
-// (`logger.error(\n  'Oops'\n)`). Log calls and thrown errors never
-// reach the user, so their messages stay quiet — but a call that already
-// closed does not hide visible copy after it:
-// `console.error(err); return <p>Oops!</p>;` still flags. Parens inside
-// string literals do not close the call, so a message such as
-// `console.error("a)b", "Oops")` stays quiet.
+// Match messages inside log calls or error constructors still open at `index`.
+// Issue #473: a returned or rejected Error can carry an internal message too.
+// A closed call leaves any following UI copy visible to the rule.
 function insideLogCall(code, index) {
   const lineStart = code.lastIndexOf("\n", index) + 1;
-  const before = code.slice(lineStart, index);
-  const calls = /\b(?:console|logger|log|Log)\.\w+\s*\(|\b(?:print|debugPrint|NSLog)\s*\(|throw\s+new\s+\w+\s*\(/g;
-  let m;
-  while ((m = calls.exec(before))) {
-    const open = m.index + m[0].lastIndexOf("(");
-    if (callStillOpen(before, open)) return true;
-  }
-  return logCallOpenAbove(code, lineStart, index);
-}
-
-function logCallOpenAbove(code, lineStart, index) {
   let start = lineStart;
   for (let lines = 0; lines < 20 && start > 0; lines++) start = code.lastIndexOf("\n", start - 2) + 1;
-  start = Math.max(start, index - 4000);
-  const calls = /(?:\b(?:console|logger|log|Log)\.\w+|\b(?:print|debugPrint|NSLog)|throw\s+new\s+\w+)\s*$/;
+  start = Math.max(start, Math.min(lineStart, index - 4000));
+  const calls = /(?:\b(?:console|logger|log|Log)\.\w+|\b(?:print|debugPrint|NSLog)|throw\s+new\s+\w+|\bnew\s+[\w$]*Error)\s*$/;
   const open = [];
   let quote = null;
   for (let i = start; i < index; i++) {
@@ -1162,39 +1167,10 @@ function logCallOpenAbove(code, lineStart, index) {
       else if (c === quote || (c === "\n" && quote !== "`")) quote = null;
     } else if ((c === '"' || c === "'" || c === "`") && !proseApostrophe(code, i)) quote = c;
     else if (c === "/" && isRegexStart(code, i)) i = skipRegex(code, i) - 1;
-    else if (c === "(") open.push(i < lineStart && calls.test(code.slice(Math.max(start, i - 60), i)));
+    else if (c === "(") open.push(calls.test(code.slice(Math.max(start, i - 60), i)));
     else if (c === ")") open.pop();
   }
   return open.includes(true);
-}
-
-// True when the `(` at `open` has no matching `)` before the end of `text`:
-// scan forward tracking paren depth, skipping string literals so a paren
-// inside a message neither closes nor opens the call.
-function callStillOpen(text, open) {
-  let depth = 0;
-  for (let i = open; i < text.length; i++) {
-    const c = text[i];
-    if (c === "\"" || c === "'" || c === "`") {
-      const quote = c;
-      i++;
-      while (i < text.length && text[i] !== quote) {
-        if (text[i] === "\\") i++;
-        i++;
-      }
-      continue;
-    }
-    if (c === "/" && isRegexStart(text, i)) {
-      i = skipRegex(text, i) - 1;
-      continue;
-    }
-    if (c === "(") depth++;
-    else if (c === ")") {
-      depth--;
-      if (depth === 0) return false;
-    }
-  }
-  return depth > 0;
 }
 
 // Index just past the bracket that closes the one at `open`.
@@ -2068,7 +2044,17 @@ const rules = [
       // rule is dropped, and likewise a prefixed declaration that follows the
       // standard one, so the pair counts once in either order. A lone
       // prefixed declaration still counts.
+      // Flutter's `BackdropFilter(filter: ImageFilter.blur(...))` is one
+      // surface (#465): the blur that is a BackdropFilter's filter is dropped.
+      const backdrops = all
+        .filter((m) => m[0] === "BackdropFilter(")
+        .map((m) => [m.index, closeOf(code, m.index + m[0].length - 1)]);
       const surfaces = all.filter((m) => {
+        if (
+          m[0] === "ImageFilter.blur" &&
+          /\bfilter:\s*(?:\w+\.)?$/.test(code.slice(Math.max(0, m.index - 100), m.index)) &&
+          backdrops.some(([start, end]) => m.index > start && m.index < end)
+        ) return false;
         if (/supports-\[$|@supports\b[^{};]*$/.test(code.slice(Math.max(0, m.index - 300), m.index))) return false;
         if (code.slice(m.index - 8, m.index) === "-webkit-") {
           return !/(?<!-webkit-)backdrop-filter\s*:(?!\s*none\b)[^{}<]*$/.test(code.slice(0, m.index - 8));
@@ -2107,7 +2093,7 @@ const rules = [
       // as with mdi. A React import from "ionicons/icons" names the camelCase variants.
       const ionicons = /(?<![\w:-])(\[(?:name|icon)\]|(?:name|icon))(?![\w:-])\s*=\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|\{[^{}]*\})/;
       const ioniconsImport = /\bimport\s*\{([^}]*)\}\s*from\s*["']ionicons\/icons["']/;
-      const re = /\bauto_awesome\b|\bAutoAwesome(?:Outlined|Rounded|Sharp|TwoTone)?(?:Icon)?\b|\bSparkles\b|\bSparklesIcon\b|\bSparkle\b|\bSparkleIcon\b|\bSparkles?FillIcon\b|\bSparks(?:Solid)?\b|\bIconSparkles\b|\bWandSparkles\b|\bWandSparklesIcon\b|✨|\b(?:Hi(?:Outline|Mini)?|Lu|Tb|Pi|Bs|Io|Ri)Sparkles?(?:Fill|Line|Outline|Sharp|Bold|Duotone|Light|Thin)?\b|\bRiSparkling(?:2)?(?:Fill|Line)?\b|\bMd(?:Outline|Round|Sharp|TwoTone)?AutoAwesome\b|\bfa(?:WandMagic)?Sparkles\b|(?<![\w-])fa-(?:wand-magic-)?sparkles(?![\w-])|(?<![\w-])ri-sparkling(?:-2)?-(?:line|fill)(?![\w-])|\bBsStars\b|(?<![\w-])bi-stars(?![\w-])|\bSparkle(?:\d{2})?(?:Regular|Filled)\b|\bWand2(?:Icon)?\b|\bStarsIcon\b|\bLucideStars\b|\bAutoFix(?:High|Normal|Off)(?:Outlined|Rounded|Sharp|TwoTone)?(?:Icon)?\b|\bMd(?:Outline|Round|Sharp|TwoTone)?AutoFix(?:High|Normal|Off)\b|\bauto_fix_(?:high|normal|off)\b/;
+      const re = /\bauto_awesome\b|\bAutoAwesome(?:Outlined|Rounded|Sharp|TwoTone)?(?:Icon)?\b|\bSparkles\b|\bSparklesIcon\b|\bSparkle\b|\bSparkleIcon\b|\bSparkles?FillIcon\b|\bSparks(?:Solid)?\b|\bIconSparkles\b|\bWandSparkles\b|\bWandSparklesIcon\b|✨|\b(?:Hi(?:Outline|Mini)?|Lu|Tb|Pi|Bs|Io|Ri)Sparkles?(?:Fill|Line|Outline|Sharp|Bold|Duotone|Light|Thin)?\b|\bRiSparkling(?:2)?(?:Fill|Line)?\b|\bMd(?:Outline|Round|Sharp|TwoTone)?AutoAwesome\b|\bfa(?:WandMagic)?Sparkles\b|(?<![\w-])fa-(?:wand-magic-)?sparkles(?![\w-])|(?<![\w-])ri-sparkling(?:-2)?-(?:line|fill)(?![\w-])|\bBsStars\b|(?<![\w-])bi-stars(?![\w-])|\bSparkle(?:\d{2})?(?:Regular|Filled)\b|\bWand2(?:Icon)?\b|\bStarsIcon\b|\bLucideStars\b|\bAutoFix(?:High|Normal|Off)(?:Outlined|Rounded|Sharp|TwoTone)?(?:Icon)?\b|\bMd(?:Outline|Round|Sharp|TwoTone)?AutoFix(?:High|Normal|Off)\b|(?<!\b(?:const|let|var|final)\s+)\bauto_fix_(?:high|normal|off)\b(?!\??\s*(?::|=(?!=)))/;
       const hits = [...matches(re, code)].map((m) => m.index);
       // Lucide's Stars is an alias of Sparkles (#408), but "Stars" is also a plain word and a
       // common rating component. It counts in a Lucide import, and as a <Stars> tag only in a
@@ -2963,6 +2949,7 @@ const rules = [
         const end = budgetedTagEnd(code, m.index, budget);
         const tag = code.slice(m.index, end === -1 ? undefined : end);
         if ((tag.startsWith("<Image") || tag.startsWith("<Picture")) && !/\ssrc\s*=/.test(tag)) continue;
+        if (tag.startsWith("<Avatar.Image") && /\ssource\s*=/.test(tag) && !/\ssrc\s*=/.test(tag)) continue;
         const stripped = tag.replace(/=\s*(?:"[^"]*"|'[^']*')/g, '=""');
         let hasAltShorthand = false;
         let hasSpread = false;
@@ -3056,10 +3043,7 @@ const rules = [
     find({ code }) {
       const hits = [];
       for (const m of matches(/\b(?:wh)?oops\b|something went wrong|\boh no\b|\buh[- ]?oh\b|\ban (?:unexpected |unknown )?error (?:has )?occurred\b/i, code)) {
-        // Log calls and thrown errors never reach the user, so skip a match
-        // inside one: console.*, logger.*, Log.*, print, debugPrint, NSLog,
-        // or `throw new Error(...)`. Only the call itself hides the match —
-        // visible copy after the call closed on the same line still flags.
+        // Skip internal messages in log calls and error constructors.
         if (insideLogCall(code, m.index)) continue;
         hits.push(m.index);
       }
@@ -3095,6 +3079,11 @@ const rules = [
         if (/^unleash$/i.test(m[0]) && /\b(?:const|let|var|new)\s+$/.test(before)) continue;
         // An object key or destructured name needs a brace or a key colon, so `Dream, unleash, create.` is copy.
         if (m[0] === "unleash" && (/^\.[A-Za-z_$]/.test(after) || (/\{[^{}]*$/.test(before) && /[{,]\s*$/.test(before) && /^\s*[:,}]/.test(after)))) continue;
+        // `all-in-one` with a `/`, `.`, `-`, `_` or a letter or digit right before
+        // or after it sits inside a URL slug, class name, i18n key or CSS selector,
+        // so it is an identifier, not copy (#475). Only the hyphenated form can sit
+        // inside an identifier, so the space form ("all in one") is left alone.
+        if (/^all-in-one$/i.test(m[0]) && (/[/.\-_A-Za-z0-9]$/.test(before) || /^(?:[/\-_A-Za-z0-9]|\.\w)/.test(after))) continue;
         hits.push(m.index);
       }
       return hits;
@@ -3124,7 +3113,22 @@ const rules = [
       // "Welcome back to the team page" stays quiet. A trailing emoji
       // ("Hello, {name} 👋"), including a skin-tone modifier ("👋🏽"), is
       // allowed before that boundary.
-      return [...matches(/\b(?:welcome back\s*(?:,\s*(?:\$?\{[^}\n]*\}|\\\((?:[^()\n]|\([^()\n]*\))*\)|\$[A-Za-z_]\w*|%(?:\d+\$)?[sd@]|[A-Za-z][A-Za-z'’\-]*(?:\s+[A-Za-z][A-Za-z'’\-]*)?))?|(?:good (?:morning|afternoon|evening)|good \$\{\w+\}|hello|hi|hey)\s*,\s*(?:\$?\{[^}\n]*\}|\\\((?:[^()\n]|\([^()\n]*\))*\)|\$[A-Za-z_]\w*|%(?:\d+\$)?[sd@]|[A-Za-z][A-Za-z'’\-]*(?:\s+[A-Za-z][A-Za-z'’\-]*)?))(?=(?:\s*[\p{Extended_Pictographic}\p{Emoji_Modifier}\uFE0F\u200D]+)?\s*(?:[!?.]|["'`}]|<|$))/iu, code)].map((m) => m.index);
+      const hits = [];
+      for (const m of matches(/\b(?:welcome back\s*(?:,\s*(?:\$?\{[^}\n]*\}|\\\((?:[^()\n]|\([^()\n]*\))*\)|\$[A-Za-z_]\w*|%(?:\d+\$)?[sd@]|[A-Za-z][A-Za-z'’\-]*(?:\s+[A-Za-z][A-Za-z'’\-]*)?))?|(?:good (?:morning|afternoon|evening)|good \$\{\w+\}|hello|hi|hey)\s*,\s*(?:\$?\{[^}\n]*\}|\\\((?:[^()\n]|\([^()\n]*\))*\)|\$[A-Za-z_]\w*|%(?:\d+\$)?[sd@]|[A-Za-z][A-Za-z'’\-]*(?:\s+[A-Za-z][A-Za-z'’\-]*)?))(?=(?:\s*[\p{Extended_Pictographic}\p{Emoji_Modifier}\uFE0F\u200D]+)?\s*(?:[!?.]|["'`}]|<|$))/iu, code)) {
+        // "World", "there", "everyone" and "all" after the comma are not names,
+        // and neither is a self-introduction ("Hi, I'm ...", "Hi, I am ...") (#474).
+        const comma = m[0].indexOf(",");
+        if (comma !== -1) {
+          const after = m[0].slice(comma + 1).trim();
+          if (/^I(?:['’]m| am)\b/i.test(after)) continue;
+          const word = /^[A-Za-z][A-Za-z'’\-]*/.exec(after);
+          if (word && ["world", "there", "everyone", "all"].includes(word[0].toLowerCase())) continue;
+        }
+        // A greeting inside a log call is not shown to a returning user (#474).
+        if (insideLogCall(code, m.index)) continue;
+        hits.push(m.index);
+      }
+      return hits;
     },
   },
   {
@@ -3506,7 +3510,7 @@ function scanSource(text, file, options = {}) {
   const stack = options.stack || stackForFile(file);
   if (!stack) return [];
   if (stack === "xml" && !/<(?:LinearLayout|ConstraintLayout|TextView|FrameLayout|RelativeLayout|manifest|application|shape|gradient|resources|androidx\.|android\.support\.)/.test(text)) return [];
-  const code = blankComments(text, stack);
+  const code = blankComments(blankTemplateComments(text, file), stack);
   const starts = lineStarts(text);
   const lines = text.split("\n");
   const ignoreRules = new Set(options.ignoreRules || []);
